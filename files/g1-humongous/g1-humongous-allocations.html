@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G1 humongous allocations: SDK upload path vs streaming</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --fg2: #59636e; --fg3: #818b98; --stroke: #d1d9e0;
+    --fill: #f6f8fa; --fill2: #e6eaef; --accent: #0969da; --warn-bg: #fff8c5; --warn-fg: #7d4e00;
+    --sdk: #c04848; --streaming: #1f8a65;
+    --r-input: #8888a8; --r-hums: #c04848; --r-humc: #f0a088; --r-eden: #70b0d8; --r-surv: #9aaadc; --r-old: #7b64b8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #181818; --fg: #e6e6e6; --fg2: #a8a8a8; --fg3: #7c7c7c; --stroke: #3a3a3a;
+      --fill: #202020; --fill2: #444444; --accent: #4c9aff; --warn-bg: #3a3210; --warn-fg: #e3c46b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 28px 24px 48px; display: flex; flex-direction: column; gap: 32px; }
+  h1 { font-size: 24px; margin: 0 0 6px; font-weight: 600; }
+  h2 { font-size: 18px; margin: 0 0 10px; font-weight: 600; }
+  h3 { font-size: 14px; margin: 0; font-weight: 600; }
+  p { margin: 0 0 10px; }
+  .secondary { color: var(--fg2); }
+  .caption { color: var(--fg3); font-size: 12px; margin-top: 6px; }
+  .grid { display: grid; gap: 24px; }
+  .cols-2 { grid-template-columns: 1fr 1fr; }
+  .cols-4 { grid-template-columns: repeat(4, 1fr); }
+  .cols-split { grid-template-columns: 1.1fr 1fr; align-items: start; }
+  @media (max-width: 860px) { .cols-2, .cols-4, .cols-split { grid-template-columns: 1fr; } }
+  .stat .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .label { color: var(--fg2); font-size: 12px; }
+  .stat.danger .value { color: var(--sdk); }
+  .stat.warning .value { color: var(--warn-fg); }
+  .card { border: 1px solid var(--stroke); border-radius: 8px; }
+  .card-header { display: flex; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--stroke); font-weight: 600; }
+  .card-header span { font-weight: 400; color: var(--fg3); font-variant-numeric: tabular-nums; }
+  .card-body { padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .callout { background: var(--warn-bg); border-radius: 8px; padding: 12px 14px; }
+  .callout b { display: block; margin-bottom: 4px; }
+  ol.steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .row.between { justify-content: space-between; }
+  button { font: inherit; padding: 4px 14px; border: 1px solid var(--stroke); border-radius: 6px; background: var(--fill); color: var(--fg); cursor: pointer; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-fg); font-size: 12px; font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--fg2); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--stroke); vertical-align: top; }
+  th { color: var(--fg2); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.warn td { background: var(--warn-bg); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  pre { background: var(--fill); border-radius: 6px; padding: 10px 12px; margin: 0; overflow-x: auto; }
+  details summary { cursor: pointer; padding: 6px 0; font-weight: 600; }
+  a { color: var(--accent); }
+  hr { border: 0; border-top: 1px solid var(--stroke); margin: 0; }
+  svg text { fill: var(--fg3); font-size: 11px; }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>G1 humongous allocations: SDK upload path vs streaming</h1>
+    <p class="secondary">This page replays G1 logs and async-profiler recordings of ResumableUploadBenchmark to show what happens in the heap when every GCS resumable upload allocates a 16 MiB buffer.</p>
+  </section>
+
+  <section>
+    <h2>The experiment</h2>
+    <p>The OpenSearch repository-gcs plugin uploads every blob larger than 5 MiB as a resumable upload. On the GCS SDK's <code>WriteChannel</code>, each upload allocates its own 16 MiB chunk buffer, and G1 treats that buffer as a humongous object. The streaming path uploads through google-api-client's <code>MediaHttpUploader</code> instead. It sends each chunk straight from the input stream, so no chunk ever sits in a heap buffer.</p>
+    <p>I ran the JVM with its default heap, 1 GiB initial and 3 GiB maximum, and 2 MiB G1 regions. GC logging used <code>-Xlog:gc*,gc+humongous=debug,gc+region=trace</code>, and async-profiler 4.5 recorded CPU and allocations.</p>
+    <p>The change and its benchmark are in <a href="https://github.com/opensearch-project/OpenSearch/pull/23995">opensearch-project/OpenSearch#23995</a>.</p>
+  </section>
+
+  <section class="grid cols-4">
+    <div class="stat danger"><div class="value">608 vs 0</div><div class="label">Humongous allocations in 76 s, one per upload</div></div>
+    <div class="stat warning"><div class="value">26 vs 0</div><div class="label">Pauses caused by humongous allocation</div></div>
+    <div class="stat"><div class="value">32 vs 2</div><div class="label">GC pauses in total</div></div>
+    <div class="stat"><div class="value">18 MiB</div><div class="label">Heap held by one 16 MiB buffer</div></div>
+  </section>
+
+  <section class="grid cols-split">
+    <div>
+      <h2>How G1 places a humongous array</h2>
+      <ol class="steps">
+        <li>G1 splits the heap into regions of equal size, 2 MiB each in this run. Any object of half a region or more is humongous, which here means 1 MiB.</li>
+        <li>A humongous array bypasses eden and the thread-local allocation buffer. G1 finds enough free regions in a row, marks the first one "starts humongous" and the rest "continues humongous", then zeroes them. From that moment they belong to the old generation.</li>
+        <li>The SDK buffer holds 16,777,216 bytes of data plus a 16-byte array header. That needs 9 regions, and the ninth one carries only those 16 bytes. So each buffer ties up 18 MiB of heap.</li>
+        <li>Before every humongous allocation, G1 compares old-generation occupancy with its threshold for starting a marking cycle. The threshold starts at 45% of the heap and adapts over time. If occupancy is above it, G1 runs a young pause with the cause "G1 Humongous Allocation".</li>
+        <li>In that pause G1 frees every humongous array that nothing references. This is eager reclaim, logged as EAGER-RECLAIM in the region trace. Occupancy falls back under the threshold, so G1 drops the marking cycle it just started and logs a "Concurrent Undo Cycle".</li>
+      </ol>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <div class="card">
+        <div class="card-header">One SDK chunk buffer in the heap</div>
+        <div class="card-body">
+          <svg id="buffer" width="100%"></svg>
+          <div class="secondary" style="font-size:12px">16,777,232 bytes across 9 contiguous 2 MiB regions. The last region keeps 2,097,136 bytes empty, 11% of the 18 MiB, until the array dies.</div>
+        </div>
+      </div>
+      <div class="callout">
+        <b>Why the SDK path pauses every 2 seconds</b>
+        The benchmark uploads about 10 blobs a second, which leaves 10 dead buffers in old generation every second. After roughly 20 of them, 171 to 180 regions or about 360 MiB, old-generation occupancy hits 45% of the 1 GiB heap. The next buffer then triggers a pause. All 26 of these pauses freed the buffers and ended in an undo cycle, so G1 did the same work over and over.
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">Heap regions of both paths at the same moment <span id="time"></span></div>
+    <div class="card-body">
+      <div class="row">
+        <button id="play">Play</button>
+        <input id="slider" type="range" min="0" value="9">
+        <span class="caption" id="range" style="margin:0"></span>
+      </div>
+      <div id="pause" style="min-height:24px"></div>
+      <div class="grid cols-2" style="gap:20px">
+        <div>
+          <div class="row between"><h3>SDK path</h3><span class="secondary" style="font-size:12px" id="sdk-counts"></span></div>
+          <svg id="map-sdk" width="100%"></svg>
+        </div>
+        <div>
+          <div class="row between"><h3>Streaming path</h3><span class="secondary" style="font-size:12px" id="streaming-counts"></span></div>
+          <svg id="map-streaming" width="100%"></svg>
+        </div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="caption">Each square is one 2 MiB G1 region. The 1,536 squares cover the 3 GiB maximum heap, and about 516 of them were committed. The frames replay the G1 region trace of one fork per path in 100 ms steps, from gc-logs/sdk-86765.log and gc-logs/streaming16-92732.log. Both runs uploaded 100 MiB blobs in 16 MiB chunks.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Over the whole run</h2>
+    <div class="grid cols-2">
+      <div>
+        <h3>Regions held by humongous upload buffers</h3>
+        <svg id="chart-humongous" width="100%"></svg>
+        <div class="caption">Sampled every second, without the input array. Each drop is a pause that freed the dead buffers.</div>
+      </div>
+      <div>
+        <h3>Eden regions</h3>
+        <svg id="chart-eden" width="100%"></svg>
+        <div class="caption">Sampled every second. Eden never grows on the SDK path, because a humongous allocation forces a young pause every 2 seconds.</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>GC pauses</h2>
+    <p class="secondary">Highlighted rows are pauses caused by a humongous allocation. The streaming fork had two ordinary young pauses in the same 76 seconds.</p>
+    <div id="pauses-streaming"></div>
+    <details>
+      <summary>SDK path, all pauses</summary>
+      <div id="pauses-sdk"></div>
+    </details>
+    <div class="caption">Taken from the "Pause" and "Humongous regions" lines of the same G1 logs. The humongous region counts include the input array's 51 regions.</div>
+  </section>
+
+  <hr>
+
+  <section>
+    <h2>In the allocation profile</h2>
+    <div class="grid cols-2">
+      <div>
+        <p>async-profiler samples allocations about every 512 KiB and weights each sample by size. Anything larger than that interval gets sampled at its full size, so every 16 MiB buffer appears in the profile. The 50 s SDK recording holds exactly 619 samples of 16,777,232 bytes. The streaming recording holds none.</p>
+        <p>The recordings label these samples jdk.ObjectAllocationInNewTLAB, although G1 placed them outside any thread-local buffer. On JDK 21, async-profiler samples through a JVM hook that doesn't report the difference, so a humongous array only stands out by its size. In the flame graph each one is a byte[] leaf at the end of this stack:</p>
+        <pre>byte[] 16,777,232 bytes
+  java.nio.HeapByteBuffer.&lt;init&gt;
+  java.nio.ByteBuffer.allocate
+  com.google.cloud.storage.Buffers.allocate
+  com.google.cloud.storage.BufferHandle$LazyBufferHandle.get
+  com.google.cloud.storage.DefaultBufferedWritableByteChannel.write
+  com.google.cloud.storage.StorageByteChannels$SynchronizedBufferedWritableByteChannel.write
+  com.google.cloud.storage.BaseStorageWriteChannel.write
+  org.opensearch.repositories.gcs.GoogleCloudStorageBlobStore$1.write</pre>
+      </div>
+      <div>
+        <h3>Allocated per upload, by site</h3>
+        <svg id="chart-sites" width="100%"></svg>
+        <div class="legend" id="sites-legend"></div>
+        <div class="caption">Each value is a recording's total allocation divided by the uploads it covered, 615 for the SDK path and 1,724 for streaming. The data comes from the async-profiler 4.5 allocation recordings.</div>
+        <table style="margin-top:10px">
+          <tr><th>Total per upload</th><th class="num">SDK path</th><th class="num">Streaming path</th></tr>
+          <tr><td>All allocations</td><td class="num">16.76 MiB</td><td class="num">0.48 MiB</td></tr>
+          <tr><td>16 MiB chunk buffer</td><td class="num">16.10 MiB</td><td class="num">0</td></tr>
+        </table>
+      </div>
+    </div>
+
+    <h3 style="margin:22px 0 8px">Profiling pages to open side by side</h3>
+    <table id="pages"></table>
+    <div class="caption">The flame graphs weight frames by allocated bytes, not by sample count.</div>
+  </section>
+</main>
+
+<script>
+const DATA = {"top":1536,"sdk":{"humongousAllocations":608,"pauses":[[6.643,0,"Pause Young (Normal)","G1 Evacuation Pause",153,109,3.387,51,51],[8.809,1,"Pause Young (Concurrent Start)","Metadata GC Threshold",458,132,6.898,195,60],[8.815,2,"Pause Remark","",136,136,2.975,null,null],[8.816,2,"Pause Cleanup","",136,136,0.066,null,null],[12.269,3,"Pause Young (Prepare Mixed)","G1 Evacuation Pause",662,114,8.983,312,51],[17.05,4,"Pause Young (Mixed)","G1 Evacuation Pause",1016,132,12.59,483,60],[19.438,5,"Pause Young (Concurrent Start)","G1 Humongous Allocation",491,115,5.592,231,51],[21.389,7,"Pause Young (Concurrent Start)","G1 Humongous Allocation",493,115,5.214,231,51],[23.818,9,"Pause Young (Concurrent Start)","G1 Humongous Allocation",494,115,5.226,231,51],[25.74,11,"Pause Young (Concurrent Start)","G1 Humongous Allocation",491,115,5.504,231,51],[27.679,13,"Pause Young (Concurrent Start)","G1 Humongous Allocation",494,115,5.738,231,51],[29.664,15,"Pause Young (Concurrent Start)","G1 Humongous Allocation",491,115,6.87,231,51],[32.805,17,"Pause Young (Concurrent Start)","G1 Humongous Allocation",493,115,11.056,231,51],[35.658,19,"Pause Young (Concurrent Start)","G1 Humongous Allocation",493,114,5.415,231,51],[38.17,21,"Pause Young (Concurrent Start)","G1 Humongous Allocation",493,114,10.188,231,51],[40.191,23,"Pause Young (Concurrent Start)","G1 Humongous Allocation",490,114,7.974,231,51],[43.7,25,"Pause Young (Concurrent Start)","G1 Humongous Allocation",491,114,27.993,231,51],[46.942,27,"Pause Young (Concurrent Start)","G1 Humongous Allocation",493,115,15.944,231,51],[49.14,29,"Pause Young (Concurrent Start)","G1 Humongous Allocation",474,114,6.161,222,51],[51.073,31,"Pause Young (Concurrent Start)","G1 Humongous Allocation",470,115,2.522,222,51],[53.136,33,"Pause Young (Concurrent Start)","G1 Humongous Allocation",473,115,2.981,222,51],[55.489,35,"Pause Young (Concurrent Start)","G1 Humongous Allocation",472,115,2.695,222,51],[57.457,37,"Pause Young (Concurrent Start)","G1 Humongous Allocation",473,115,2.566,222,51],[59.335,39,"Pause Young (Concurrent Start)","G1 Humongous Allocation",473,115,2.491,222,51],[61.166,41,"Pause Young (Concurrent Start)","G1 Humongous Allocation",473,115,2.365,222,51],[63.036,43,"Pause Young (Concurrent Start)","G1 Humongous Allocation",472,115,2.754,222,51],[64.886,45,"Pause Young (Concurrent Start)","G1 Humongous Allocation",471,115,2.846,222,51],[67.225,47,"Pause Young (Concurrent Start)","G1 Humongous Allocation",475,115,3.792,222,51],[69.076,49,"Pause Young (Concurrent Start)","G1 Humongous Allocation",471,115,2.588,222,51],[70.952,51,"Pause Young (Concurrent Start)","G1 Humongous Allocation",471,115,2.536,222,51],[72.813,53,"Pause Young (Concurrent Start)","G1 Humongous Allocation",472,115,2.566,222,51],[74.65,55,"Pause Young (Concurrent Start)","G1 Humongous Allocation",471,115,2.425,222,51]],"undo":26,"series":[[0.0,0,0,0,0],[1.0,5,0,1,0],[2.0,5,0,1,0],[3.0,5,0,1,0],[4.0,5,0,1,0],[5.0,5,0,1,0],[6.0,8,0,1,0],[7.0,25,4,1,0],[8.0,28,4,1,81],[9.0,3,6,1,27],[10.0,7,6,1,117],[11.0,10,6,1,207],[12.0,13,6,1,261],[13.0,4,6,1,72],[14.0,8,6,1,162],[15.0,12,6,1,252],[16.0,15,6,1,342],[17.0,19,6,1,423],[18.0,4,6,1,45],[19.0,7,6,1,144],[20.0,4,6,1,54],[21.0,8,6,1,153],[22.0,5,6,1,63],[23.0,8,6,1,144],[24.0,3,6,1,27],[25.0,6,6,1,117],[26.0,3,7,1,27],[27.0,7,7,1,126],[28.0,3,7,1,36],[29.0,6,7,1,126],[30.0,3,7,1,27],[31.0,6,7,1,99],[32.0,8,7,1,144],[33.0,2,6,1,18],[34.0,4,6,1,54],[35.0,7,6,1,135],[36.0,3,6,1,36],[37.0,7,6,1,108],[38.0,9,6,1,171],[39.0,4,6,1,81],[40.0,7,6,1,171],[41.0,4,6,1,63],[42.0,6,6,1,108],[43.0,7,6,1,144],[44.0,3,6,1,18],[45.0,4,6,1,54],[46.0,7,6,1,135],[47.0,3,3,5,9],[48.0,5,3,5,81],[49.0,8,3,5,162],[50.0,4,1,7,81],[51.0,7,1,7,171],[52.0,4,1,7,90],[53.0,8,1,7,162],[54.0,4,1,7,81],[55.0,7,1,7,135],[56.0,3,1,7,36],[57.0,7,1,7,126],[58.0,3,1,7,54],[59.0,7,1,7,144],[60.0,4,1,7,63],[61.0,7,1,7,162],[62.0,4,1,7,81],[63.0,8,1,7,171],[64.0,5,1,7,99],[65.0,3,1,7,18],[66.0,4,1,7,63],[67.0,8,1,7,153],[68.0,4,1,7,72],[69.0,7,1,7,171],[70.0,4,1,7,90],[71.0,2,1,7,9],[72.0,5,1,7,108],[73.0,2,1,7,18],[74.0,5,1,7,108],[75.0,3,1,7,36],[76.0,6,1,7,99]],"rate":[0,0,0,0,0,0,0,9,9,10,10,6,8,10,10,10,9,5,11,10,11,10,9,7,10,10,11,10,10,9,8,5,6,4,9,9,8,7,10,10,8,5,4,6,4,9,6,8,9,10,10,10,8,10,6,8,10,11,10,10,11,10,10,11,10,5,10,10,11,10,10,11,9,10,11,7,0],"frames":[[18.5,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F323S6_1F30E3_6E2H1C8_1013O1E1"],[18.6,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F314S6_1F30E3_6E2H1C8_1013O1E1"],[18.7,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F305S6_1F30E3_6E2H1C8_1013O1E1"],[18.8,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F296S6_1F29E4_6E2H1C8_1013O1E1"],[18.9,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F287S6_1F29E4_6E2H1C8_1013O1E1"],[19.0,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F278S6_1F29E4_6E2H1C8_1013O1E1"],[19.1,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F269S6_1F29E4_6E2H1C8_1013O1E1"],[19.2,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F260S6_1F28E5_6E2H1C8_1013O1E1"],[19.3,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F251S6_1F28E5_6E2H1C8_1013O1E1"],[19.4,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F242S6_1F27E6_6E2H1C8_1013O1E1"],[19.5,"D51H1C8F410_1F21S6F6_6F10E1_1013O1E1"],[19.6,"D51H1C8H1C8F401_1F21S6F6_6F9E2_1013O1E1"],[19.7,"D51H1C8H1C8H1C8F392_1F21S6F6_6F9E2_1013O1E1"],[19.8,"D51H1C8H1C8H1C8H1C8F383_1F21S6F6_6F9E2_1013O1E1"],[19.9,"D51H1C8H1C8H1C8H1C8H1C8F374_1F21S6F6_6F8E3_1013O1E1"],[20.0,"D51H1C8H1C8H1C8H1C8H1C8H1C8F365_1F21S6F6_6F8E3_1013O1E1"],[20.1,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8F356_1F21S6F6_6F8E3_1013O1E1"],[20.2,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F347_1F21S6F6_6F7E4_1013O1E1"],[20.3,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F338_1F21S6F6_6F7E4_1013O1E1"],[20.4,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F329_1F21S6F6_6F6E5_1013O1E1"],[20.5,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F320_1F21S6F6_6F6E5_1013O1E1"],[20.6,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F311_1F21S6F6_6F6E5_1013O1E1"],[20.7,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F302_1F21S6F6_6F5E6_1013O1E1"],[20.8,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F284_1F21S6F6_6F5E6_1013O1E1"],[20.9,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F275_1F21S6F6_6F5E6_1013O1E1"],[21.0,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F266_1F21S6F6_6F4E7_1013O1E1"],[21.1,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F266_1F21S6F6_6F4E7_1013O1E1"],[21.2,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F248_1F21S6F6_6F4E7_1013O1E1"],[21.3,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F239_1F21S6F6_6F3E8_1013O1E1"],[21.4,"D51H1C8F410_1F30S3_6S3F6E2_1013O1E1"],[21.5,"D51H1C8H1C8F401_1F30S3_6S3F6E2_1013O1E1"],[21.6,"D51H1C8H1C8H1C8F392_1F30S3_6S3F6E2_1013O1E1"],[21.7,"D51H1C8H1C8H1C8H1C8F383_1F30S3_6S3F6E2_1013O1E1"],[21.8,"D51H1C8H1C8H1C8H1C8H1C8F374_1F30S3_6S3F5E3_1013O1E1"],[21.9,"D51H1C8H1C8H1C8H1C8H1C8H1C8F365_1F30S3_6S3F5E3_1013O1E1"],[22.0,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8F356_1F30S3_6S3F4E4_1013O1E1"],[22.1,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F347_1F30S3_6S3F4E4_1013O1E1"],[22.2,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F338_1F30S3_6S3F4E4_1013O1E1"],[22.3,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F329_1F30S3_6S3F3E5_1013O1E1"],[22.4,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F320_1F30S3_6S3F3E5_1013O1E1"],[22.5,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F311_1F30S3_6S3F2E6_1013O1E1"],[22.6,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F302_1F30S3_6S3F2E6_1013O1E1"],[22.7,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F293_1F30S3_6S3F2E6_1013O1E1"],[22.8,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F284_1F30S3_6S3F2E6_1013O1E1"],[22.9,"D51H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8H1C8F275_1F30S3_6S3F1E7_1013O1E1"]]},"streaming":{"humongousAllocations":0,"pauses":[[6.392,0,"Pause Young (Normal)","G1 Evacuation Pause",153,109,3.643,51,51],[32.533,1,"Pause Young (Normal)","G1 Evacuation Pause",519,113,69.51,51,51]],"undo":0,"series":[[0.0,0,0,0,0],[1.0,5,0,1,0],[2.0,5,0,1,0],[3.0,5,0,1,0],[4.0,5,0,1,0],[5.0,5,0,1,0],[6.0,8,0,1,0],[7.0,28,4,1,0],[8.0,36,4,1,0],[9.0,43,4,1,0],[10.0,51,4,1,0],[11.0,58,4,1,0],[12.0,61,4,1,0],[13.0,69,4,1,0],[14.0,76,4,1,0],[15.0,84,4,1,0],[16.0,91,4,1,0],[17.0,99,4,1,0],[18.0,103,4,1,0],[19.0,110,4,1,0],[20.0,118,4,1,0],[21.0,124,4,1,0],[22.0,132,4,1,0],[23.0,136,4,1,0],[24.0,143,4,1,0],[25.0,150,4,1,0],[26.0,157,4,1,0],[27.0,164,4,1,0],[28.0,172,4,1,0],[29.0,178,4,1,0],[30.0,186,4,1,0],[31.0,194,4,1,0],[32.0,202,4,1,0],[33.0,5,6,1,0],[34.0,8,6,1,0],[35.0,16,6,1,0],[36.0,23,6,1,0],[37.0,32,6,1,0],[38.0,39,6,1,0],[39.0,46,6,1,0],[40.0,53,6,1,0],[41.0,61,6,1,0],[42.0,67,6,1,0],[43.0,75,6,1,0],[44.0,80,6,1,0],[45.0,85,6,1,0],[46.0,90,6,1,0],[47.0,96,6,1,0],[48.0,103,6,1,0],[49.0,110,6,1,0],[50.0,118,6,1,0],[51.0,125,6,1,0],[52.0,133,6,1,0],[53.0,141,6,1,0],[54.0,149,6,1,0],[55.0,152,6,1,0],[56.0,160,6,1,0],[57.0,167,6,1,0],[58.0,175,6,1,0],[59.0,182,6,1,0],[60.0,189,6,1,0],[61.0,197,6,1,0],[62.0,205,6,1,0],[63.0,211,6,1,0],[64.0,217,6,1,0],[65.0,222,6,1,0],[66.0,228,6,1,0],[67.0,236,6,1,0],[68.0,243,6,1,0],[69.0,251,6,1,0],[70.0,257,6,1,0],[71.0,263,6,1,0],[72.0,270,6,1,0],[73.0,277,6,1,0],[74.0,284,6,1,0],[75.0,292,6,1,0]],"rate":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"frames":[[18.5,"D51F350E82S4E25_1023O1"],[18.6,"D51F350E82S4E25_1023O1"],[18.7,"D51F349E83S4E25_1023O1"],[18.8,"D51F348E84S4E25_1023O1"],[18.9,"D51F347E85S4E25_1023O1"],[19.0,"D51F347E85S4E25_1023O1"],[19.1,"D51F346E86S4E25_1023O1"],[19.2,"D51F345E87S4E25_1023O1"],[19.3,"D51F344E88S4E25_1023O1"],[19.4,"D51F343E89S4E25_1023O1"],[19.5,"D51F343E89S4E25_1023O1"],[19.6,"D51F342E90S4E25_1023O1"],[19.7,"D51F341E91S4E25_1023O1"],[19.8,"D51F341E91S4E25_1023O1"],[19.9,"D51F340E92S4E25_1023O1"],[20.0,"D51F339E93S4E25_1023O1"],[20.1,"D51F338E94S4E25_1023O1"],[20.2,"D51F338E94S4E25_1023O1"],[20.3,"D51F338E94S4E25_1023O1"],[20.4,"D51F338E94S4E25_1023O1"],[20.5,"D51F336E96S4E25_1023O1"],[20.6,"D51F336E96S4E25_1023O1"],[20.7,"D51F335E97S4E25_1023O1"],[20.8,"D51F334E98S4E25_1023O1"],[20.9,"D51F334E98S4E25_1023O1"],[21.0,"D51F333E99S4E25_1023O1"],[21.1,"D51F332E100S4E25_1023O1"],[21.2,"D51F332E100S4E25_1023O1"],[21.3,"D51F330E102S4E25_1023O1"],[21.4,"D51F330E102S4E25_1023O1"],[21.5,"D51F329E103S4E25_1023O1"],[21.6,"D51F329E103S4E25_1023O1"],[21.7,"D51F327E105S4E25_1023O1"],[21.8,"D51F327E105S4E25_1023O1"],[21.9,"D51F326E106S4E25_1023O1"],[22.0,"D51F325E107S4E25_1023O1"],[22.1,"D51F325E107S4E25_1023O1"],[22.2,"D51F324E108S4E25_1023O1"],[22.3,"D51F323E109S4E25_1023O1"],[22.4,"D51F323E109S4E25_1023O1"],[22.5,"D51F322E110S4E25_1023O1"],[22.6,"D51F321E111S4E25_1023O1"],[22.7,"D51F321E111S4E25_1023O1"],[22.8,"D51F321E111S4E25_1023O1"],[22.9,"D51F321E111S4E25_1023O1"]]}};
+const NS = "http://www.w3.org/2000/svg";
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const REGION_VAR = { D: "--r-input", H: "--r-hums", C: "--r-humc", E: "--r-eden", S: "--r-surv", O: "--r-old", F: "--fill2", _: "--fill" };
+const LEGEND = [["H", "Humongous, first region of an upload buffer"], ["C", "Humongous, following region"], ["D", "Benchmark's 100 MiB input array"],
+  ["E", "Eden"], ["S", "Survivor"], ["O", "Old"], ["F", "Free, committed"], ["_", "Not committed"]];
+
+function el(tag, attrs, parent) {
+  const node = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+  if (parent) parent.appendChild(node);
+  return node;
+}
+function text(parent, x, y, value, attrs) {
+  const node = el("text", Object.assign({ x, y }, attrs || {}), parent);
+  node.textContent = value;
+  return node;
+}
+function decode(rle) {
+  let out = "";
+  for (const m of rle.matchAll(/([A-Z_])(\d+)/g)) out += m[1].repeat(Number(m[2]));
+  return out;
+}
+function counts(map) {
+  const c = {};
+  for (const ch of map) c[ch] = (c[ch] || 0) + 1;
+  return c;
+}
+
+document.getElementById("legend").innerHTML = LEGEND.map(([k, label]) =>
+  `<span><i style="background:var(${REGION_VAR[k]})"></i>${label}</span>`).join("");
+
+(function bufferDiagram() {
+  const svg = document.getElementById("buffer");
+  const w = 64, gap = 6, h = 44, width = 9 * w + 8 * gap;
+  svg.setAttribute("viewBox", `0 0 ${width} ${h + 34}`);
+  svg.style.maxWidth = "720px";
+  for (let i = 0; i < 9; i++) {
+    const x = i * (w + gap), last = i === 8;
+    el("rect", { x, y: 0, width: w, height: h, rx: 3, fill: "var(--fill2)", stroke: "var(--stroke)" }, svg);
+    el("rect", { x, y: 0, width: last ? 2 : w, height: h, rx: last ? 0 : 3, fill: i === 0 ? "var(--r-hums)" : "var(--r-humc)" }, svg);
+    text(svg, x + w / 2, h + 15, i === 0 ? "first" : last ? "16 B used" : "2 MiB", { "text-anchor": "middle" });
+    text(svg, x + w / 2, h + 29, `region ${i + 1}`, { "text-anchor": "middle", style: "font-size:10px" });
+  }
+})();
+
+function regionMap(svg, columns, length) {
+  const step = 8, size = 7, rows = Math.ceil(length / columns);
+  svg.setAttribute("viewBox", `0 0 ${columns * step} ${rows * step}`);
+  const rects = [];
+  for (let i = 0; i < length; i++) {
+    rects.push(el("rect", { x: (i % columns) * step, y: Math.floor(i / columns) * step, width: size, height: size, rx: 1 }, svg));
+  }
+  return (map) => {
+    for (let i = 0; i < rects.length; i++) rects[i].setAttribute("fill", `var(${REGION_VAR[map[i]] || "--fill2"})`);
+  };
+}
+
+(function player() {
+  const frames = DATA.sdk.frames.length;
+  const slider = document.getElementById("slider");
+  slider.max = frames - 1;
+  document.getElementById("range").textContent = `${DATA.sdk.frames[0][0].toFixed(1)} to ${DATA.sdk.frames[frames - 1][0].toFixed(1)} s`;
+  const drawSdk = regionMap(document.getElementById("map-sdk"), 48, DATA.top);
+  const drawStreaming = regionMap(document.getElementById("map-streaming"), 48, DATA.top);
+  let timer = null;
+
+  function show(index) {
+    slider.value = index;
+    const sdkMap = decode(DATA.sdk.frames[index][1]);
+    const streamingMap = decode(DATA.streaming.frames[index][1]);
+    drawSdk(sdkMap);
+    drawStreaming(streamingMap);
+    const time = DATA.sdk.frames[index][0];
+    const previous = index > 0 ? DATA.sdk.frames[index - 1][0] : time - 0.1;
+    document.getElementById("time").textContent = `t = ${time.toFixed(1)} s`;
+    const s = counts(sdkMap), t = counts(streamingMap);
+    document.getElementById("sdk-counts").textContent = `${s.H || 0} upload buffers · ${s.E || 0} eden`;
+    document.getElementById("streaming-counts").textContent = `0 upload buffers · ${t.E || 0} eden`;
+    const pause = DATA.sdk.pauses.find((p) => p[0] > previous && p[0] <= time);
+    document.getElementById("pause").innerHTML = pause
+      ? `<span class="pill">GC(${pause[1]}) ${pause[2]}</span> <span class="secondary" style="font-size:12px">${pause[3]} · heap ${pause[4]} → ${pause[5]} MB · humongous regions ${pause[7]} → ${pause[8]} · ${pause[6]} ms</span>`
+      : `<span class="caption">Step to 19.5 s or 21.4 s for the frame right after a pause caused by a humongous allocation.</span>`;
+  }
+  slider.addEventListener("input", () => { stop(); show(Number(slider.value)); });
+  function stop() { if (timer) { clearInterval(timer); timer = null; document.getElementById("play").textContent = "Play"; } }
+  document.getElementById("play").addEventListener("click", () => {
+    if (timer) { stop(); return; }
+    document.getElementById("play").textContent = "Pause";
+    timer = setInterval(() => show((Number(slider.value) + 1) % frames), 220);
+  });
+  show(9);
+})();
+
+function lineChart(svg, series) {
+  const W = 560, H = 240, m = { l: 40, r: 12, t: 12, b: 42 };
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const xs = series[0].points.map((p) => p[0]);
+  const xMax = Math.max(...xs), yMaxRaw = Math.max(1, ...series.flatMap((s) => s.points.map((p) => p[1])));
+  const yStep = yMaxRaw > 200 ? 100 : 50, yMax = Math.ceil(yMaxRaw / yStep) * yStep;
+  const x = (v) => m.l + (v / xMax) * (W - m.l - m.r);
+  const y = (v) => H - m.b - (v / yMax) * (H - m.t - m.b);
+  for (let v = 0; v <= yMax; v += yStep) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--stroke)", "stroke-width": 0.6 }, svg);
+    text(svg, m.l - 6, y(v) + 4, String(v), { "text-anchor": "end" });
+  }
+  for (let v = 0; v <= xMax; v += 10) text(svg, x(v), H - m.b + 15, String(v), { "text-anchor": "middle" });
+  text(svg, (m.l + W - m.r) / 2, H - 6, "Seconds since JVM start", { "text-anchor": "middle" });
+  text(svg, 12, (m.t + H - m.b) / 2, "Regions (2 MiB)", { "text-anchor": "middle", transform: `rotate(-90 12 ${(m.t + H - m.b) / 2})` });
+  let lx = m.l + 8;
+  for (const s of series) {
+    el("polyline", { points: s.points.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" "), fill: "none", stroke: s.color, "stroke-width": 1.6 }, svg);
+    el("rect", { x: lx, y: m.t + 2, width: 10, height: 10, rx: 2, fill: s.color }, svg);
+    const label = text(svg, lx + 14, m.t + 11, s.name);
+    lx += 14 + s.name.length * 6.4 + 16;
+    label.style.fill = "var(--fg2)";
+  }
+}
+const sdkSeries = DATA.sdk.series, streamingSeries = DATA.streaming.series;
+lineChart(document.getElementById("chart-humongous"), [
+  { name: "SDK path", color: "var(--sdk)", points: sdkSeries.map((s) => [s[0], s[4]]) },
+  { name: "Streaming path", color: "var(--streaming)", points: streamingSeries.map((s) => [s[0], s[4]]) },
+]);
+lineChart(document.getElementById("chart-eden"), [
+  { name: "SDK path", color: "var(--sdk)", points: sdkSeries.map((s) => [s[0], s[1]]) },
+  { name: "Streaming path", color: "var(--streaming)", points: streamingSeries.map((s) => [s[0], s[1]]) },
+]);
+
+function pauseTable(pauses) {
+  const rows = pauses.map((p) => `<tr class="${p[3] === "G1 Humongous Allocation" ? "warn" : ""}"><td class="num">${p[0].toFixed(2)}</td><td class="num">${p[1]}</td><td>${p[2]}</td><td>${p[3] || "—"}</td><td class="num">${p[4]} → ${p[5]}</td><td class="num">${p[7] === null ? "—" : `${p[7]} → ${p[8]}`}</td><td class="num">${p[6].toFixed(1)}</td></tr>`).join("");
+  return `<table><tr><th class="num">Time (s)</th><th class="num">GC</th><th>Pause</th><th>Cause</th><th class="num">Heap (MB)</th><th class="num">Humongous regions</th><th class="num">Duration (ms)</th></tr>${rows}</table>`;
+}
+document.getElementById("pauses-streaming").innerHTML = pauseTable(DATA.streaming.pauses);
+document.getElementById("pauses-sdk").innerHTML = pauseTable(DATA.sdk.pauses);
+
+(function sitesChart() {
+  const SITES = [["16 MiB chunk buffer, Buffers.allocate", 16.1, 0, "--r-hums"], ["128 KiB copy buffer, writeBlobResumable", 0.116, 0.109, "--r-eden"],
+    ["HTTP and test-server read buffers, BufferedInputStream", 0.099, 0.07, "--r-surv"], ["Everything else", 0.445, 0.305, "--r-input"]];
+  const svg = document.getElementById("chart-sites");
+  const W = 560, H = 130, l = 110, r = 70, max = 18;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const x = (v) => l + (v / max) * (W - l - r);
+  for (let v = 0; v <= max; v += 3) {
+    el("line", { x1: x(v), x2: x(v), y1: 8, y2: H - 28, stroke: "var(--stroke)", "stroke-width": 0.6 }, svg);
+    text(svg, x(v), H - 14, `${v}`, { "text-anchor": "middle" });
+  }
+  text(svg, (l + W - r) / 2, H - 1, "MiB allocated per upload", { "text-anchor": "middle" });
+  [["SDK path", 1, 16.76], ["Streaming path", 2, 0.48]].forEach(([name, col, total], row) => {
+    const yy = 16 + row * 44;
+    text(svg, l - 8, yy + 17, name, { "text-anchor": "end", style: "fill:var(--fg2);font-size:12px" });
+    let acc = 0;
+    for (const site of SITES) {
+      const v = site[col];
+      el("rect", { x: x(acc), y: yy, width: Math.max(0, x(acc + v) - x(acc)), height: 26, fill: `var(${site[3]})` }, svg);
+      acc += v;
+    }
+    text(svg, x(acc) + 6, yy + 17, `${total} MiB`, { style: "fill:var(--fg2);font-size:12px" });
+  });
+  document.getElementById("sites-legend").innerHTML = SITES.map((s) => `<span><i style="background:var(${s[3]})"></i>${s[0]}</span>`).join("");
+})();
+
+(function pages() {
+  const PAGES = [
+    ["flamegraphs/sdk-alloc.html", "Allocated bytes, SDK path", "One tower about 96% wide, ending in com.google.cloud.storage.Buffers.allocate, ByteBuffer.allocate and HeapByteBuffer.<init>."],
+    ["flamegraphs/streaming16-alloc.html", "Allocated bytes, streaming path", "No tower. The widest frames are the 128 KiB copy buffer in writeBlobResumable, about 22%, and the HTTP read buffers, about 14%."],
+    ["flamegraphs/alloc-diff-sdk-vs-streaming16.html", "Difference, with the SDK path as base and streaming as new", "The Buffers.allocate tower disappears. Both totals cover a 50 s recording, and streaming finished 2.8 times more uploads in it, so the drop per upload is bigger than it looks."],
+    ["flamegraphs/sdk-alloc-chunk-buffer-only.html", "SDK path, only stacks through Buffers.allocate", "The whole call path from the benchmark down to the 16 MiB allocation."],
+    ["flamegraphs/sdk-alloc-heatmap.html", "Allocation samples over time, SDK path", "Select a time range to see its flame graph. A 16 MiB sample shows up about every 81 ms, one per upload."],
+    ["flamegraphs/streaming16-alloc-heatmap.html", "Allocation samples over time, streaming path", "The same view for the streaming path."],
+  ];
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  document.getElementById("pages").innerHTML = "<tr><th>Page</th><th>Shows</th><th>What to look for</th></tr>" +
+    PAGES.map(([href, shows, look]) => `<tr><td><a href="${href}" target="_blank"><code>${href.split("/").pop()}</code></a></td><td>${shows}</td><td>${esc(look)}</td></tr>`).join("");
+})();
+</script>
+</body>
+</html>
