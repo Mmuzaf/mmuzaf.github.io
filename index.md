@@ -14,7 +14,7 @@ layout: default
 
 ### 2026
 
-- [G1 Humongous Allocations in GCS Resumable Uploads](_posts/jvm/2026-12-14-g1-humongous-allocations-gcs-resumable-uploads.md)
+- [G1 Humongous Allocations in GCS Resumable Uploads](/2026/12/14/g1-humongous-allocations-gcs-resumable-uploads.html)
 
 ### 2025
 
