@@ -15,6 +15,7 @@ layout: default
 ### 2026
 
 - [G1 Humongous Allocations in GCS Resumable Uploads](/2026/12/14/g1-humongous-allocations-gcs-resumable-uploads.html)
+- [CEP-38: Try the CQL management API](/cep-38/)
 
 ### 2025
 
